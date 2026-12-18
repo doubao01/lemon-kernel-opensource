@@ -2,18 +2,19 @@ name: lemoncore build + registry check
 
 on:
   push:
-    branches: [feat/plugin-dir-env]
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
 
 jobs:
-  build:
+  # 旧核心 01-lemoncore/LemonCore.c：只验证 LEMON_PLUGIN_DIR 覆盖行为
+  legacy-core:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Compile LemonCore.c
+      - name: Compile 01-lemoncore/LemonCore.c
         run: gcc -O2 -o /tmp/lemoncore 01-lemoncore/LemonCore.c
 
       - name: Registry loads from LEMON_PLUGIN_DIR (363 tools)
@@ -39,3 +40,68 @@ jobs:
           echo "tools=$n"
           pkill -f '/tmp/lemoncore 8798' || true
           [ "$n" -eq 5 ]
+
+  # 当前内核 releases/v1.13.0/LemonCore_v113.c：编译 + 端点 + 新方法
+  current-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile releases/v1.13.0/LemonCore_v113.c
+        run: gcc -O2 -o /tmp/core113 releases/v1.13.0/LemonCore_v113.c
+
+      - name: Version is 1.13.0
+        run: |
+          set -e
+          /tmp/core113 --version | grep -q '1.13.0'
+
+      - name: Boot with plugins and check endpoints
+        run: |
+          set -e
+          LEMON_PLUGIN_DIR="$PWD/06-plugins" /tmp/core113 8797 8790 0 &
+          sleep 2
+
+          h=$(curl -s http://127.0.0.1:8797/healthz)
+          echo "healthz=$h"
+          echo "$h" | python3 -c 'import sys,json;d=json.load(sys.stdin);assert d["version"]=="1.13.0",d;assert d["tools"]==363,d'
+
+          r=$(curl -s http://127.0.0.1:8797/readyz)
+          echo "readyz=$r"
+          echo "$r" | python3 -c 'import sys,json;d=json.load(sys.stdin);assert d["ready"] is True,d'
+
+          n=$(curl -s -X POST http://127.0.0.1:8797 -H 'Content-Type: application/json' \
+               -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
+               | python3 -c 'import sys,json;print(len(json.load(sys.stdin)["result"]["tools"]))')
+          echo "tools=$n"
+          [ "$n" -eq 363 ]
+
+          pkill -f '/tmp/core113 8797' || true
+
+      - name: kernel/search returns scored matches
+        run: |
+          set -e
+          LEMON_PLUGIN_DIR="$PWD/06-plugins" /tmp/core113 8796 8790 0 &
+          sleep 2
+          curl -s -X POST http://127.0.0.1:8796 -H 'Content-Type: application/json' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"kernel/search","params":{"query":"partition","limit":3}}' \
+            | python3 -c 'import sys,json;d=json.load(sys.stdin);r=d["result"];assert r["count"]>0,d;assert all(m["score"]>0 for m in r["matches"]),d;print("search ok:",[m["name"] for m in r["matches"]])'
+          pkill -f '/tmp/core113 8796' || true
+
+      - name: kernel/tool_info takes name (not tool)
+        run: |
+          set -e
+          LEMON_PLUGIN_DIR="$PWD/06-plugins" /tmp/core113 8795 8790 0 &
+          sleep 2
+          curl -s -X POST http://127.0.0.1:8795 -H 'Content-Type: application/json' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"kernel/tool_info","params":{"name":"pilot_tap"}}' \
+            | python3 -c 'import sys,json;d=json.load(sys.stdin)["result"];assert d["found"] is True,d;print("tool_info ok:",d["name"])'
+          pkill -f '/tmp/core113 8795' || true
+
+      - name: /metrics exposes v1.13 observation blocks
+        run: |
+          set -e
+          /tmp/core113 8794 8790 0 &
+          sleep 2
+          curl -s http://127.0.0.1:8794/metrics \
+            | python3 -c 'import sys,json;d=json.load(sys.stdin);[d[k] for k in ("bltin","search","latency","errors_by_class","upstream_cache")];print("metrics ok, keys:",len(d))'
+          pkill -f '/tmp/core113 8794' || true
